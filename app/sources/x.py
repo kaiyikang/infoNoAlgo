@@ -1,4 +1,7 @@
-"""Selected X accounts via twitterapi.io -> RSS at /x.xml. English tweets get a Chinese translation."""
+"""Selected X accounts -> RSS at /x.xml. English tweets get a Chinese translation.
+
+Set SORSA_API_KEY in the app environment to use Sorsa instead of X_API_KEY.
+Keep X_QUERY set. Sorsa charges per search page."""
 
 import html
 import os
@@ -14,7 +17,7 @@ from common import conn, translate
 router = APIRouter()
 API = "https://api.twitterapi.io/twitter/tweet/advanced_search"
 QUERY = os.getenv("X_QUERY", "")  # e.g. "from:a OR from:b"; ponytail: from a private List later
-MAX_PAGES = 5  # cost guard: up to 20 tweets per page, billed per tweet
+MAX_PAGES = 5  # maximum requests per refresh
 
 
 with conn() as c:
@@ -24,26 +27,49 @@ with conn() as c:
     )
 
 
+def _from_sorsa(t: dict) -> dict:
+    """Build the same GUID and translation inputs used by row() and refresh()."""
+    user = t["user"]
+    username = user["username"]
+    return {
+        "url": f"https://x.com/{username}/status/{t['id']}",
+        "text": t.get("full_text") or "",
+        "lang": t.get("lang"),
+        "createdAt": t["created_at"],
+        "author": {"name": user.get("display_name") or username, "userName": username},
+    }
+
+
 def fetch(since: int) -> list[dict]:
     """All tweets matching QUERY since a unix time, newest first."""
+    sorsa_key = os.getenv("SORSA_API_KEY", "").strip()
+    query = f"({QUERY}) since_time:{since}"
     tweets, cursor = [], ""
+    seen = set()
     for _ in range(MAX_PAGES):
-        r = httpx.get(
-            API,
-            headers={"X-API-Key": os.environ["X_API_KEY"]},
-            params={
-                "query": f"({QUERY}) since_time:{since}",
-                "queryType": "Latest",
-                "cursor": cursor,
-            },
-            timeout=30,
-        )
+        if sorsa_key:
+            body = {"query": query, "order": "latest"}
+            if cursor:
+                body["next_cursor"] = cursor
+            r = httpx.post(
+                "https://api.sorsa.io/v3/search-tweets",
+                headers={"ApiKey": sorsa_key}, json=body, timeout=30, follow_redirects=False,
+            )
+        else:
+            r = httpx.get(
+                API,
+                headers={"X-API-Key": os.environ["X_API_KEY"]},
+                params={"query": query, "queryType": "Latest", "cursor": cursor},
+                timeout=30,
+            )
         r.raise_for_status()
         d = r.json()
-        tweets += d["tweets"]
-        if not d["has_next_page"]:
+        batch = d["tweets"]
+        tweets.extend(_from_sorsa(t) if sorsa_key else t for t in batch)
+        cursor = d.get("next_cursor")
+        if not batch or not cursor or cursor in seen or not d.get("has_next_page", True):
             break
-        cursor = d["next_cursor"]
+        seen.add(cursor)
     return tweets
 
 
